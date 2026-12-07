@@ -24,6 +24,7 @@ void main() {
     PhotoViewController? controller,
     PhotoViewScaleStateController? scaleStateController,
     bool flingTakeOver = true,
+    int pages = 2,
   }) {
     return MaterialApp(
       home: Scaffold(
@@ -46,6 +47,9 @@ void main() {
                       const BoxDecoration(color: Color(0xFF111111)),
                 ),
                 const ColoredBox(color: Color(0xFF442222)),
+                // 连翻用例追加的后续页（默认不追加，保持两页）。
+                for (var i = 2; i < pages; i++)
+                  ColoredBox(color: i.isEven ? const Color(0xFF224466) : const Color(0xFF442244)),
               ],
             ),
           ),
@@ -967,4 +971,435 @@ void main() {
     expect(controller.scale, closeTo(1500, 0.5));
   });
 
+  // ─────────────── 【连翻跟手】（2026-12-07）───────────────
+  // 用户反馈「翻页揭示效果快速滑动时跟不上，同一张图上搓好几次才翻过
+  // 去」。三处根因（均在 PageSettleTakeOver）：
+  // ① 速度估计：SDK VelocityTracker 连续段 ≥3 样本才出速度，短促搓动
+  //    的 move 只有 1~2 个 → 判 0 → 弹回；
+  // ② 目标页按「当前位置最近页」算、不按手势累加：上一次翻页未过半页
+  //    时再搓，目标仍是同一页（手势被吞），速度没估出来还弹回原页；
+  // ③ 弹簧刚度固定，不随滑动快慢/连翻节奏变化。
+  // 修复：down 入样本 + 连续段首尾差分兜底；弹簧被打断时基准取被打断
+  // 那次的目标页；刚度随抬手速度/连翻收紧；外加「无松手动画时直翻」
+  //（最后一个 move 才刚过 slop，页面零位移、无 ballistic 可接管）与
+  // 悬停兜底。下列用例全部手写 synthesized move（TestGesture 不暴露
+  // pointer id / synthesized）；8ms 间隔 = 真机 120Hz resampling。
+
+  Future<void> rawDown(WidgetTester tester, int pointer, Offset at, int t) async {
+    await tester.sendEventToBinding(PointerDownEvent(
+      pointer: pointer,
+      position: at,
+      timeStamp: Duration(milliseconds: t),
+    ));
+    await tester.pump(const Duration(milliseconds: 8));
+  }
+
+  Future<void> rawMove(WidgetTester tester, int pointer, Offset from, Offset to,
+      int t, {int frameMs = 8}) async {
+    await tester.sendEventToBinding(PointerMoveEvent(
+      pointer: pointer,
+      position: to,
+      delta: to - from,
+      synthesized: true,
+      timeStamp: Duration(milliseconds: t),
+    ));
+    await tester.pump(Duration(milliseconds: frameMs));
+  }
+
+  /// 抬手 + 两拍接管窗（弹簧已起但未推进：Ticker 首帧 dt=0）。
+  Future<void> rawUp(WidgetTester tester, int pointer, Offset at, int t) async {
+    await tester.sendEventToBinding(PointerUpEvent(
+      pointer: pointer,
+      position: at,
+      timeStamp: Duration(milliseconds: t),
+    ));
+    await tester.pump(const Duration(milliseconds: 16));
+    await tester.pump(const Duration(milliseconds: 16));
+  }
+
+  /// 一次向左的快速搓动：[moves] 步 × [step]px（默认 4×15 = 1875px/s）。
+  Future<void> quickSwipe(
+    WidgetTester tester, {
+    required int pointer,
+    required int t0,
+    int moves = 4,
+    double step = 15,
+  }) async {
+    const start = Offset(400, 300);
+    await rawDown(tester, pointer, start, t0);
+    var t = t0 + 8;
+    var x = start.dx;
+    for (var i = 0; i < moves; i++) {
+      await rawMove(tester, pointer, Offset(x, start.dy), Offset(x - step, start.dy), t);
+      x -= step;
+      t += 8;
+    }
+    await rawUp(tester, pointer, Offset(x, start.dy), t);
+  }
+
+  /// 让翻页弹簧行进到未过半页处（两次搓动之间 ~90ms 的真机节奏）。
+  Future<void> advanceSpringALittle(WidgetTester tester) async {
+    await tester.pump(const Duration(milliseconds: 16)); // 弹簧首帧 dt=0
+    await tester.pump(const Duration(milliseconds: 60));
+  }
+
+  testWidgets('快速短搓（仅 2 个 move）→ 直翻到下一页，不弹回', (tester) async {
+    tester.view.physicalSize = const Size(800, 600);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final pageController = PageController();
+    await tester.pumpWidget(buildApp(pageController: pageController));
+    await tester.pump(const Duration(milliseconds: 300));
+
+    // 2×15px：第 2 个 move 才刚过 18px slop——drag 刚 accept 就松手，页面
+    // 零位移，physics 判已到位不起 ballistic。修复前：速度通道无从触发
+    //（无动画可接管）→ 纹丝不动。
+    await quickSwipe(tester, pointer: 7, t0: 0, moves: 2);
+    expect(pageOffset(pageController), 0.0,
+        reason: '前置自检：页面零位移，没有可供接管的松手动画');
+    await tester.pumpAndSettle();
+    expect(pageOffset(pageController), 800.0,
+        reason: '短促搓动（1875px/s）= 一次轻扫，应直翻到下一页');
+  });
+
+  testWidgets('翻页未落位时再次短搓 → 目标累加到下一页，不回退', (tester) async {
+    tester.view.physicalSize = const Size(800, 600);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final pageController = PageController();
+    await tester.pumpWidget(buildApp(pageController: pageController, pages: 4));
+    await tester.pump(const Duration(milliseconds: 300));
+
+    await quickSwipe(tester, pointer: 7, t0: 0);
+    await advanceSpringALittle(tester);
+    final mid = pageOffset(pageController);
+    expect(mid, inInclusiveRange(100, 400),
+        reason: '前置自检：翻页行进中且未过半页（按最近页算目标仍是第 1 页）');
+
+    // 修复前：最近页 round(0.3)=0，同向再搓目标仍是第 1 页（手势被吞）；
+    // 若这次搓动速度没估出来则弹回第 0 页（上一次进度全丢）。
+    await quickSwipe(tester, pointer: 8, t0: 1000, moves: 2);
+    await tester.pumpAndSettle();
+    expect(pageOffset(pageController), 1600.0,
+        reason: '打断后基准取被打断那次的目标页（第 1 页）→ 再翻一页到第 2 页');
+  });
+
+  testWidgets('连搓 3 次 → 翻 3 页（每一次手势都算数）', (tester) async {
+    tester.view.physicalSize = const Size(800, 600);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final pageController = PageController();
+    await tester.pumpWidget(buildApp(pageController: pageController, pages: 5));
+    await tester.pump(const Duration(milliseconds: 300));
+
+    for (var i = 0; i < 3; i++) {
+      await quickSwipe(tester, pointer: 7 + i, t0: i * 1000);
+      await advanceSpringALittle(tester);
+    }
+    await tester.pumpAndSettle();
+    expect(pageOffset(pageController), 2400.0,
+        reason: '修复前只翻 1 页：页面未过半页时后续搓动目标一直是第 1 页');
+  });
+
+  testWidgets('翻页未落位时反向搓 → 撤销，回上一页', (tester) async {
+    tester.view.physicalSize = const Size(800, 600);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final pageController = PageController();
+    await tester.pumpWidget(buildApp(pageController: pageController, pages: 4));
+    await tester.pump(const Duration(milliseconds: 300));
+
+    await quickSwipe(tester, pointer: 7, t0: 0);
+    await advanceSpringALittle(tester);
+
+    // 反向（向右）搓：基准仍是被打断那次的目标（第 1 页）→ 目标 = 第 0 页。
+    await rawDown(tester, 8, const Offset(300, 300), 1000);
+    for (var i = 0; i < 4; i++) {
+      await rawMove(tester, 8, Offset(300.0 + i * 15, 300),
+          Offset(315.0 + i * 15, 300), 1008 + i * 8);
+    }
+    await rawUp(tester, 8, const Offset(360, 300), 1040);
+    await tester.pumpAndSettle();
+    expect(pageOffset(pageController), 0.0,
+        reason: '反向轻扫 = 撤销未落位的那次翻页');
+  });
+
+  testWidgets('翻页未落位时慢拖松手 → 仍按位置通道（不累加）', (tester) async {
+    tester.view.physicalSize = const Size(800, 600);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final pageController = PageController();
+    await tester.pumpWidget(buildApp(pageController: pageController, pages: 4));
+    await tester.pump(const Duration(milliseconds: 300));
+
+    await quickSwipe(tester, pointer: 7, t0: 0);
+    await advanceSpringALittle(tester);
+
+    // 慢拖（每步 120ms，抬手速度 ≈ 0）停在半页前松手：位置通道回最近页。
+    final g = await tester.startGesture(const Offset(400, 300));
+    for (var i = 0; i < 4; i++) {
+      await g.moveBy(const Offset(-15, 0));
+      await tester.pump(const Duration(milliseconds: 120));
+    }
+    await g.up();
+    await tester.pumpAndSettle();
+    expect(pageOffset(pageController), 0.0,
+        reason: '连翻累加只属于速度通道；慢拖的落点由手指位置决定');
+  });
+
+  testWidgets('翻页动画中纯点击 → 回最近页（不悬停、不累加）', (tester) async {
+    tester.view.physicalSize = const Size(800, 600);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final pageController = PageController();
+    await tester.pumpWidget(buildApp(pageController: pageController, pages: 4));
+    await tester.pump(const Duration(milliseconds: 300));
+
+    await quickSwipe(tester, pointer: 7, t0: 0);
+    await advanceSpringALittle(tester);
+
+    await rawDown(tester, 8, const Offset(400, 300), 1000);
+    await rawUp(tester, 8, const Offset(400, 300), 1050);
+    await tester.pumpAndSettle();
+    expect(pageOffset(pageController), 0.0,
+        reason: '点击打断翻页 = 停下来，回最近页（审查 P2 既有语义）');
+  });
+
+  testWidgets('点按类手势不被直翻误判', (tester) async {
+    tester.view.physicalSize = const Size(800, 600);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final pageController = PageController();
+    await tester.pumpWidget(buildApp(pageController: pageController));
+    await tester.pump(const Duration(milliseconds: 300));
+
+    // a. 纯点击。
+    await rawDown(tester, 7, const Offset(400, 300), 0);
+    await rawUp(tester, 7, const Offset(400, 300), 60);
+    await tester.pumpAndSettle();
+    expect(pageOffset(pageController), 0.0, reason: '纯点击不翻页');
+
+    // b. 点击带微抖 3px（375px/s，过轻扫阈值 250 但净位移远未过 slop）。
+    await rawDown(tester, 7, const Offset(400, 300), 1000);
+    await rawMove(tester, 7, const Offset(400, 300), const Offset(397, 300), 1008);
+    await rawUp(tester, 7, const Offset(397, 300), 1016);
+    await tester.pumpAndSettle();
+    expect(pageOffset(pageController), 0.0, reason: '点击微抖不翻页');
+
+    // c. 未过 slop 的快速微动 15px（1875px/s）：原生语义是点按，直翻
+    //    要求净水平位移过 slop（与 tap 严格互斥，避免双重响应）。
+    await rawDown(tester, 7, const Offset(400, 300), 2000);
+    await rawMove(tester, 7, const Offset(400, 300), const Offset(385, 300), 2008);
+    await rawUp(tester, 7, const Offset(385, 300), 2016);
+    await tester.pumpAndSettle();
+    expect(pageOffset(pageController), 0.0, reason: '未过 slop 的微动保持点按语义');
+
+    // d. 垂直滑动（上滑面板，收尾带 5px 水平抖）：dy 主导，速度通道静默。
+    await rawDown(tester, 7, const Offset(400, 400), 3000);
+    await rawMove(tester, 7, const Offset(400, 400), const Offset(400, 385), 3008);
+    await rawMove(tester, 7, const Offset(400, 385), const Offset(400, 370), 3016);
+    await rawMove(tester, 7, const Offset(400, 370), const Offset(395, 355), 3024);
+    await rawUp(tester, 7, const Offset(395, 355), 3032);
+    await tester.pumpAndSettle();
+    expect(pageOffset(pageController), 0.0, reason: '垂直主导手势不翻页');
+  });
+
+  testWidgets('未放大态双指捏合 → 不翻页（直翻只认单指序列）', (tester) async {
+    tester.view.physicalSize = const Size(800, 600);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final pageController = PageController();
+    final controller = PhotoViewController();
+    final scaleStateController = PhotoViewScaleStateController();
+    await tester.pumpWidget(buildApp(
+      pageController: pageController,
+      controller: controller,
+      scaleStateController: scaleStateController,
+    ));
+    await tester.pump(const Duration(milliseconds: 300));
+
+    // 首指预滑 10px 后二指加入并张开（fork 多指声明 → 缩放）。
+    await rawDown(tester, 7, const Offset(400, 300), 0);
+    await rawMove(tester, 7, const Offset(400, 300), const Offset(390, 300), 8);
+    await rawDown(tester, 8, const Offset(500, 300), 16);
+    await rawMove(tester, 7, const Offset(390, 300), const Offset(380, 300), 24);
+    await rawMove(tester, 8, const Offset(500, 300), const Offset(515, 300), 32);
+    await rawMove(tester, 7, const Offset(380, 300), const Offset(360, 300), 40);
+    await rawMove(tester, 8, const Offset(515, 300), const Offset(540, 300), 48);
+    await rawUp(tester, 7, const Offset(360, 300), 56);
+    await rawUp(tester, 8, const Offset(540, 300), 64);
+    await tester.pumpAndSettle();
+
+    expect(controller.scale, greaterThan(600), reason: '前置自检：捏合张开生效');
+    expect(pageOffset(pageController), 0.0, reason: '多指是捏合，不得被判成轻扫翻页');
+  });
+
+  testWidgets('放大态：弹回动画中按住反向拖 → 松手回最近页，不悬停两页间', (tester) async {
+    tester.view.physicalSize = const Size(800, 600);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final pageController = PageController();
+    final controller = PhotoViewController();
+    final scaleStateController = PhotoViewScaleStateController();
+    await tester.pumpWidget(buildApp(
+      pageController: pageController,
+      controller: controller,
+      scaleStateController: scaleStateController,
+      flingTakeOver: false, // 与 detail_page 放大态一致
+    ));
+    await tester.pump(const Duration(milliseconds: 300));
+    await doubleTapZoom(tester,
+        controller: controller, scaleStateController: scaleStateController);
+
+    // 平移到左边界贴边。
+    final g1 = await tester.startGesture(const Offset(400, 300));
+    for (var i = 0; i < 8; i++) {
+      await g1.moveBy(const Offset(-50, 0));
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    await g1.up();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    // 外拖让位：PageView 接管露出下一张，松手起弹回。
+    final g2 = await tester.startGesture(const Offset(400, 300));
+    for (var i = 0; i < 6; i++) {
+      await g2.moveBy(const Offset(-25, 0));
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    await g2.up();
+    await tester.pump(const Duration(milliseconds: 16));
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(pageOffset(pageController), greaterThan(0),
+        reason: '前置自检：弹回进行中（页面停在两页间）');
+
+    // 弹回中途按住反向拖：fork 赢 arena（图内平移），PageView 不动、无
+    // 新的松手动画。修复前页面一直悬停在两页间直到下次手势。
+    final g3 = await tester.startGesture(const Offset(400, 300));
+    for (var i = 0; i < 6; i++) {
+      await g3.moveBy(const Offset(30, 0));
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    await g3.up();
+    await tester.pumpAndSettle();
+    expect(pageOffset(pageController), 0.0,
+        reason: '悬停兜底：无动画的松手后应回最近页（放大态不走直翻）');
+  });
+
+  testWidgets('末页向前搓 → 不越界', (tester) async {
+    tester.view.physicalSize = const Size(800, 600);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final pageController = PageController();
+    await tester.pumpWidget(buildApp(pageController: pageController));
+    await tester.pump(const Duration(milliseconds: 300));
+    pageController.jumpToPage(1);
+    await tester.pump(const Duration(milliseconds: 100));
+
+    await quickSwipe(tester, pointer: 7, t0: 1000);
+    await tester.pumpAndSettle();
+    expect(pageOffset(pageController), 800.0, reason: '末页外甩停在末页');
+  });
+
+  // 翻页动画随抬手速度收紧（位置通道/慢速保持基线）。进度 = 松手后
+  // 150ms 走完的比例；基线弹簧（stiffness 110）理论值 63%。
+  Future<double> progressAt150ms(
+      WidgetTester tester, PageController c, double target, Future<void> Function() gesture) async {
+    await gesture();
+    final from = pageOffset(c);
+    await tester.pump(const Duration(milliseconds: 16)); // 弹簧首帧 dt=0
+    await tester.pump(const Duration(milliseconds: 150));
+    final p = (pageOffset(c) - from) / (target - from);
+    await tester.pumpAndSettle();
+    expect(pageOffset(c), target, reason: '最终落位目标页');
+    return p;
+  }
+
+  testWidgets('快滑（3750px/s）翻页动画：150ms 进度 > 74%', (tester) async {
+    tester.view.physicalSize = const Size(800, 600);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final pageController = PageController();
+    await tester.pumpWidget(buildApp(pageController: pageController));
+    await tester.pump(const Duration(milliseconds: 300));
+
+    final p = await progressAt150ms(tester, pageController, 800, () async {
+      await rawDown(tester, 7, const Offset(500, 300), 0);
+      for (var i = 0; i < 4; i++) {
+        await rawMove(tester, 7, Offset(500.0 - i * 30, 300),
+            Offset(470.0 - i * 30, 300), 8 + i * 8);
+      }
+      await rawUp(tester, 7, const Offset(380, 300), 40);
+    });
+    expect(p, greaterThan(0.74),
+        reason: '滑得越快翻页越快：快滑应明显快于基线（63%）');
+  });
+
+  testWidgets('慢速轻扫（625px/s）翻页动画：150ms 进度贴近基线', (tester) async {
+    tester.view.physicalSize = const Size(800, 600);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final pageController = PageController();
+    await tester.pumpWidget(buildApp(pageController: pageController));
+    await tester.pump(const Duration(milliseconds: 300));
+
+    final p = await progressAt150ms(tester, pageController, 800, () async {
+      await rawDown(tester, 7, const Offset(500, 300), 0);
+      await tester.pump(const Duration(milliseconds: 8));
+      for (var i = 0; i < 5; i++) {
+        await rawMove(tester, 7, Offset(500.0 - i * 10, 300),
+            Offset(490.0 - i * 10, 300), 16 + i * 16, frameMs: 16);
+      }
+      await rawUp(tester, 7, const Offset(450, 300), 96);
+    });
+    expect(p, inInclusiveRange(0.60, 0.70),
+        reason: '慢速轻扫只比基线略快（全局加速档曾被用户判「太快」）');
+  });
+
+  testWidgets('慢拖过半页松手（位置通道）：翻页动画 = 基线手感', (tester) async {
+    tester.view.physicalSize = const Size(800, 600);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final pageController = PageController();
+    await tester.pumpWidget(buildApp(pageController: pageController));
+    await tester.pump(const Duration(milliseconds: 300));
+
+    final p = await progressAt150ms(tester, pageController, 800, () async {
+      final g = await tester.startGesture(const Offset(400, 300));
+      for (var i = 0; i < 9; i++) {
+        await g.moveBy(const Offset(-50, 0));
+        await tester.pump(const Duration(milliseconds: 40));
+      }
+      await g.up();
+      await tester.pump(const Duration(milliseconds: 16));
+      await tester.pump(const Duration(milliseconds: 16));
+    });
+    expect(p, inInclusiveRange(0.58, 0.68),
+        reason: '位置通道不随速度收紧：单次慢速翻页手感不变');
+  });
 }

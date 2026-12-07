@@ -370,6 +370,10 @@ class _ZoomableImageState extends State<ZoomableImage> {
       // 触发=只在双击撞上回弹边沿窗口时发生）。
       if (_isCurrentPage) {
         state?.isZoomedNotifier.value = _isZooming;
+        // 【当前页真放大态】速度通道开关判据（detail_page
+        // pageZoomedNotifier doc）：只认真放大（zoomedIn）。
+        state?.pageZoomedNotifier.value =
+            value == PhotoViewScaleState.zoomedIn;
       }
       // 【放大升档触发】离散状态信号（无数值判据边界）：进入放大态即
       // 请求 4096（immich loadOriginal 语义的按需版）。幂等——重复
@@ -401,8 +405,18 @@ class _ZoomableImageState extends State<ZoomableImage> {
       widget.shouldDisableScroll?.call(hasPendingZoom);
       if (hasPendingZoom) {
         inh?.isZoomedNotifier.value = true;
+        // 真放大态不在此预写：放大成功时 setZoomedInExplicitly 同帧回调
+        // 上面 _scaleStateChangedCallback 上报；重放失败（无尺寸）预写
+        // 会把轻扫速度通道卡在关闭态。
         _handleTopDoubleTap(pending, replay: true);
         return;
+      }
+      // 【新页初始上报·真放大态】新页成为当前页而它可晚于 sel 变化才
+      // build（跳页）——_onSelectedChanged 的广播它没收到，首帧按自身
+      // 缩放态补报。新页恒为 initial → false：沉浸粘性不适用于这个标志
+      //（图没放大，轻扫翻页的速度通道必须开着）。
+      if (inh != null && _isCurrentPage) {
+        inh.pageZoomedNotifier.value = _isReallyZoomed;
       }
       // 【沉浸粘性】新页 initial 不写 isZoomedNotifier=false：沉浸态翻页
       // 保持栏隐藏（用户定稿 2026-09-12「翻页不需要拉起顶栏底栏」）。
@@ -479,6 +493,7 @@ class _ZoomableImageState extends State<ZoomableImage> {
       final state = _inherited;
       state?.isZoomedNotifier.value = false;
       state?.zoomTransformNotifier.value = ZoomTransform.identity;
+      if (_isCurrentPage) state?.pageZoomedNotifier.value = false;
     }
   }
 
@@ -551,6 +566,14 @@ class _ZoomableImageState extends State<ZoomableImage> {
   /// page→build潮恒定 715-725ms，updfl 与潮同刻）。
   void _onSelectedChanged() {
     if (!mounted) return;
+    // 【当前页真放大态上报】（detail_page pageZoomedNotifier doc）：sel
+    // 变化 = 当前页换了，新当前页把自己的缩放态报上去（只认 zoomedIn，
+    // 见 _isReallyZoomed）。覆盖两条路：沉浸粘性下翻到的新页（initial →
+    // false，轻扫速度通道恢复）；拖过半又拖回的放大页（未复位 → true，
+    // 贴边外拖的精细操作保护仍然在）。
+    if (_isCurrentPage) {
+      _inherited?.pageZoomedNotifier.value = _isReallyZoomed;
+    }
     // ⚠️ 翻走复位【绝不能】挂在 sel 变化瞬间：PageView 拖过半页 sel 即变，
     // 但用户手指还按着（可能拖回）——此刻复位 _isZooming 会让「下滑关闭」
     // 手势复活 → 拖动中的垂直分量触发 maybePop → 整个 DetailPage 被销毁
@@ -834,6 +857,14 @@ class _ZoomableImageState extends State<ZoomableImage> {
     if (sel == null || idx == null) return true;
     return sel == idx;
   }
+
+  /// 本页【真放大态】（放大且未缩回）：仅认 scaleState == zoomedIn。
+  /// [_isZooming]（`!= initial`）不能当放大判据——photo_view 把 scale 回到
+  /// initial 及以下的态标成 zoomedOut（双指缩回原尺寸 / 双击缩小容差
+  /// 失准残留），`zoomedOut != initial` 会被误判成放大态；同
+  /// [_updatePhotoViewController] 的取舍。
+  bool get _isReallyZoomed =>
+      _scaleStateController.scaleState == PhotoViewScaleState.zoomedIn;
 
   /// 回退/加载态 Hero 的原比例紧框：cover 展开式飞行（immich，shuttle
   /// 取网格端方形 cover child）要求 viewer 端 hero rect 恒为原比例

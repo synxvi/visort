@@ -153,6 +153,18 @@ class _DetailPageState extends ConsumerState<DetailPage>
 
   final ValueNotifier<bool> enableFullScreenNotifier = ValueNotifier(false);
   final ValueNotifier<bool> isZoomedNotifier = ValueNotifier(false);
+
+  /// 【当前页真放大态】当前页图片处于放大态（scaleState == zoomedIn，由
+  /// 当前页 ZoomableImage 上报）——轻扫翻页速度通道（PageSettleTakeOver
+  /// .flingTakeOver）的开关：放大态贴边外拖是精细操作，手指速度天然超
+  /// 阈值会被误判成轻扫，速度通道关闭（2026-09-12 用户实证）。
+  ///
+  /// ⚠️ 不能复用 [isZoomedNotifier]：那是沉浸态标志——有粘性（放大后翻
+  /// 到的新页保持 true）且用 `!= initial` 判定（photo_view 把双指缩回原
+  /// 尺寸标成 zoomedOut）。图并未放大却关着速度通道 =「放大看过图之后
+  /// 轻扫只能拖过半页才翻」（2026-12-07 用户反馈「快速滑动同一张图上
+  /// 搓好几次才翻」的主因之一）。
+  final ValueNotifier<bool> pageZoomedNotifier = ValueNotifier(false);
   final ValueNotifier<ZoomTransform> zoomTransformNotifier = ValueNotifier(
     ZoomTransform.identity,
   );
@@ -710,6 +722,7 @@ class _DetailPageState extends ConsumerState<DetailPage>
     _selectedIndexNotifier.dispose();
     enableFullScreenNotifier.dispose();
     isZoomedNotifier.dispose();
+    pageZoomedNotifier.dispose();
     zoomTransformNotifier.dispose();
     isInSharedCollectionNotifier.dispose();
     showingThumbnailFallbackNotifier.dispose();
@@ -818,6 +831,7 @@ class _DetailPageState extends ConsumerState<DetailPage>
       isInSharedCollectionNotifier: isInSharedCollectionNotifier,
       showingThumbnailFallbackNotifier: showingThumbnailFallbackNotifier,
       isZoomedNotifier: isZoomedNotifier,
+      pageZoomedNotifier: pageZoomedNotifier,
       selectedIndexNotifier: _selectedIndexNotifier,
       doubleTapHandlers: _doubleTapHandlers,
       zoomTransformNotifier: zoomTransformNotifier,
@@ -901,6 +915,9 @@ class _DetailPageState extends ConsumerState<DetailPage>
     // 图片」的根（真机体感 2026-09-12）。速度通道（轻扫翻页）放大态
     // 关闭：贴边外拖是精细操作，手指速度天然超阈值会被误判成轻扫
     // 强制翻页（真机实证 2026-09-12）。child 固定，zoomed 变化只换参。
+    // 开关判据是【当前页真放大态】pageZoomedNotifier 而非沉浸标志
+    // isZoomedNotifier（后者有粘性：放大后翻到的新页图并未放大，若拿
+    // 它判，沉浸态下未放大的图轻扫也被关掉速度通道，2026-12-07）。
     return NotificationListener<ScrollStartNotification>(
       onNotification: (n) {
         // 【条驱动打断检测】（2026-09-14 审查 P2）：条驱动 220ms 窗口内
@@ -916,7 +933,7 @@ class _DetailPageState extends ConsumerState<DetailPage>
         return false;
       },
       child: ValueListenableBuilder<bool>(
-      valueListenable: isZoomedNotifier,
+        valueListenable: pageZoomedNotifier,
       builder: (context, zoomed, child) => PageSettleTakeOver(
         controller: _pageController,
         enabled: !_swipeLocked && !_popping,
@@ -1086,10 +1103,11 @@ class _DetailPageState extends ConsumerState<DetailPage>
           // 垂直手势门仍用），仅退出 physics 判定。
           physics: _swipeLocked || _popping
               ? const NeverScrollableScrollPhysics()
-              // 【snap 快收尾】默认 PageScrollPhysics spring 过阻尼
-              //（100/1.1）尾巴长 =「最后一小段减速感」；Snap 版
-              // stiffness 200 / ratio 0.9 快落位轻弹（真机体感实证
-              // 2026-09-12）。parent Bouncing 保留 overscroll 手感。
+              // 【snap 弹簧】Snap 版 stiffness 110 / ratio 1.05（比原生
+              // 100/1.1 只收一点尾巴；130 档被用户判「太快」，
+              // 2026-09-12）。松手后的落位由 PageSettleTakeOver 自驱：
+              // 刚度随抬手速度 / 连翻节奏收紧（其 _springFor）。
+              // parent Bouncing 保留 overscroll 手感。
               : const SnapPageScrollPhysics(parent: BouncingScrollPhysics()),
           controller: _pageController,
           itemCount: _files.length,

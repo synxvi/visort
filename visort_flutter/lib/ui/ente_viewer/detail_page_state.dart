@@ -151,6 +151,13 @@ class InheritedDetailPageState extends InheritedWidget {
   final ValueNotifier<String?> showingThumbnailFallbackNotifier;
   final ValueNotifier<bool> isZoomedNotifier;
 
+  /// 【当前页真放大态】当前页图片处于放大态（scaleState == zoomedIn），
+  /// 仅由当前页 ZoomableImage 上报——轻扫翻页速度通道的开关判据
+  ///（放大态贴边外拖是精细操作，速度通道关闭）。与 [isZoomedNotifier]
+  ///（沉浸态标志，有粘性且被 zoomedOut 污染）是两回事，不可互换
+  ///（见 DetailPage.pageZoomedNotifier doc）。
+  final ValueNotifier<bool> pageZoomedNotifier;
+
   /// 当前选中页索引（PageView/条联动）——子页 ZoomableImage 用它判断
   /// 自己是否为当前显示页：预建途经页（allowImplicitScrolling ±1）跳过
   /// 重加载/盘缓存探测/条 heavy 预取，翻到时 build 自然重排（push 窗口
@@ -186,6 +193,7 @@ class InheritedDetailPageState extends InheritedWidget {
     required this.isInSharedCollectionNotifier,
     required this.showingThumbnailFallbackNotifier,
     required this.isZoomedNotifier,
+    required this.pageZoomedNotifier,
     required this.selectedIndexNotifier,
     required this.doubleTapHandlers,
     required this.zoomTransformNotifier,
@@ -249,6 +257,7 @@ class InheritedDetailPageState extends InheritedWidget {
       oldWidget.showingThumbnailFallbackNotifier !=
           showingThumbnailFallbackNotifier ||
       oldWidget.isZoomedNotifier != isZoomedNotifier ||
+      oldWidget.pageZoomedNotifier != pageZoomedNotifier ||
       oldWidget.selectedIndexNotifier != selectedIndexNotifier ||
       oldWidget.zoomTransformNotifier != zoomTransformNotifier;
 }
