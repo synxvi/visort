@@ -8,6 +8,8 @@
 // transitionBuilder 内用弹簧 simulation 把线性 animation 映射成弹簧曲线。
 // 锚点展开：复用 home_screen_android.dart 的 Matrix4 translate·scale·translate 技巧。
 
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 import 'package:visort_flutter/core/theme/app_colors.dart';
@@ -103,6 +105,12 @@ Future<T?> showSpringPopup<T>({
 /// [menuWidth] = 菜单宽度（用于精确定位 Positioned）。
 /// [menuBuilder] 只构建菜单内容本体（不含 Stack/Positioned），
 /// 本函数负责定位 + 锚点缩放 + fade。
+///
+/// [anchorTopGlobalDy]（可选）= 触发控件顶边的屏幕 y，开启防屏底截断：
+/// 菜单下方放不下（底边超出屏底 − 20）时改为翻到控件上方展开，上方也
+/// 放不下则贴底钳制，弹簧支点仍钉在锚点上。不给 = 不处理（越出屏底的
+/// 部分被裁掉）——矮菜单够用；高菜单（如缓存进度明细 ~260dp）在靠屏底
+/// 的行触发时必须给，见 [_SpringAnchorScale]。
 Future<T?> showSpringPopupFromAnchor<T>({
   required BuildContext context,
   required WidgetBuilder menuBuilder,
@@ -111,6 +119,7 @@ Future<T?> showSpringPopupFromAnchor<T>({
   required double menuLeft,
   required double menuTop,
   required double menuWidth,
+  double? anchorTopGlobalDy,
   bool dismissible = true,
   String barrierLabel = 'popup',
   Color barrierColor = Colors.transparent,
@@ -154,6 +163,8 @@ Future<T?> showSpringPopupFromAnchor<T>({
               dx: dx,
               dy: dy,
               spring: spring,
+              menuTop: menuTop,
+              anchorTopGlobalDy: anchorTopGlobalDy,
               child: menuBuilder(ctx),
             ),
           ),
@@ -170,13 +181,20 @@ Future<T?> showSpringPopupFromAnchor<T>({
 }
 
 /// 锚点弹簧缩放：以菜单内坐标 (dx,dy) 为支点，弹簧 scale 0→1。
-/// 监听路由 animation（push 0→1 / pop 1→0）。
-class _SpringAnchorScale extends StatelessWidget {
+/// 监听路由动画（push 0→1 / pop 1→0）。
+///
+/// [anchorTopGlobalDy] 非空时带防屏底截断：菜单下方放不下（底边超出屏底
+/// − [_screenMargin]）→ 整体上提 [_lift]，翻到触发控件上方；上方也放不下
+/// 则贴底钳制。菜单高度含折行、构建期未知，故每帧布局后按实测高度算
+/// 上提量；scale 首帧为 0（不可见），第二帧起才生效，无视觉跳变。
+class _SpringAnchorScale extends StatefulWidget {
   const _SpringAnchorScale({
     required this.animation,
     required this.dx,
     required this.dy,
     required this.spring,
+    required this.menuTop,
+    required this.anchorTopGlobalDy,
     required this.child,
   });
 
@@ -184,27 +202,77 @@ class _SpringAnchorScale extends StatelessWidget {
   final double dx;
   final double dy;
   final SpringDescription spring;
+  final double menuTop;
+
+  /// 触发控件顶边的屏幕 y；null = 不做防截断（原位）。
+  final double? anchorTopGlobalDy;
   final Widget child;
 
   @override
+  State<_SpringAnchorScale> createState() => _SpringAnchorScaleState();
+}
+
+class _SpringAnchorScaleState extends State<_SpringAnchorScale> {
+  /// 菜单与屏幕上下边缘的最小间隙（与调用方水平钳制的 20 同值）。
+  static const _screenMargin = 20.0;
+
+  /// 菜单整体上提量（0 = 原位）。
+  double _lift = 0;
+
+  @override
   Widget build(BuildContext context) {
+    // 每帧布局后按实测高度复核（动画期间逐帧重建；菜单内容只在打开
+    // 瞬间定，收敛后 lift 不变、不再触发重建）。
+    WidgetsBinding.instance.addPostFrameCallback(_resolveLift);
     return AnimatedBuilder(
-      animation: animation,
+      animation: widget.animation,
       builder: (ctx, _) {
-        final sim = AppSprings.simulation(from: 0.0, to: 1.0, spring: spring);
-        final tSec = animation.value * 1.0;
+        final sim = AppSprings.simulation(from: 0.0, to: 1.0, spring: widget.spring);
+        final tSec = widget.animation.value * 1.0;
         final s = sim.x(tSec).clamp(0.0, 1.2);
+        final lift = _lift;
+        final pivotDy = widget.dy + lift;
         return Transform(
           alignment: Alignment.topLeft,
-          // 以锚点缩放：T(dx,dy)·S·T(-dx,-dy)，让 (dx,dy) 点保持不动。
+          // 以锚点缩放：T(dx,pivotDy)·S·T(-dx,-pivotDy)，再整体上提 lift
+          // ——支点经上提平移仍落在锚点 (dx,dy) 上：上提后面板依旧从按钮
+          // 处长出来、向上展开（T(dx,dy)·S·T(-dx,-dy) 的上提等价形）。
           transform: Matrix4.identity()
-            ..translateByDouble(dx, dy, 0, 1)
+            ..translateByDouble(0, -lift, 0, 1)
+            ..translateByDouble(widget.dx, pivotDy, 0, 1)
             ..scaleByDouble(s, s, 1, 1)
-            ..translateByDouble(-dx, -dy, 0, 1),
-          child: child,
+            ..translateByDouble(-widget.dx, -pivotDy, 0, 1),
+          child: widget.child,
         );
       },
     );
+  }
+
+  void _resolveLift(Duration _) {
+    if (!mounted) return;
+    final box = context.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize) return;
+    final lift = _liftFor(
+      height: box.size.height,
+      screenH: MediaQuery.sizeOf(context).height,
+    );
+    if (lift != _lift) setState(() => _lift = lift);
+  }
+
+  /// 菜单高 [height]、屏高 [screenH] 时的上提量（恒 ≥ 0）。
+  double _liftFor({required double height, required double screenH}) {
+    final anchorTop = widget.anchorTopGlobalDy;
+    if (anchorTop == null) return 0;
+    if (widget.menuTop + height + _screenMargin <= screenH) return 0; // 下方放得下
+    // 翻到触发控件上方（间隙与下方的 4 对称）。
+    final aboveTop = anchorTop - 4 - height;
+    if (aboveTop >= _screenMargin) return widget.menuTop - aboveTop;
+    // 上方也放不下（面板比屏高）：尽量贴底、不出顶边。
+    final clampedTop = math.max(
+      _screenMargin,
+      math.min(widget.menuTop, screenH - _screenMargin - height),
+    );
+    return widget.menuTop - clampedTop;
   }
 }
 
