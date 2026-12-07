@@ -267,7 +267,7 @@ class AppConfig {
     this.mlIndexEnabled = true,
     this.mlFaceEnabled = false,
     this.deleteConfirmEnabled = true,
-    this.drawerAnimSpeed = DrawerAnimSpeed.comfortable,
+    this.drawerAnimSpeed = DrawerAnimSpeed.fast,
     this.defaultHomePage = DefaultHomePage.gallery,
     this.galleryLayout = HomeLayout.grid,
     this.galleryGridColumns = 3,
@@ -350,8 +350,9 @@ class AppConfig {
   /// 「彻底删除」确认不受此开关影响（不可恢复操作恒确认）。
   final bool deleteConfirmEnabled;
 
-  /// 抽屉开合动画档位（舒适/快速），默认舒适（2026-09 用户定稿；
-  /// 原 Material 黄金值快速）。
+  /// 抽屉开合动画档位（舒适/快速），默认快速（Material 黄金值；2026-12-07
+  /// 核对出厂默认值清单时定，此前 2026-09 曾定舒适）。只影响新装用户：
+  /// 首启语言落定时整份配置即落盘，已装用户保持自己存下的档位。
   final DrawerAnimSpeed drawerAnimSpeed;
 
   /// 默认首页：启动进入的一级页 + 其它一级页返回键的终点。
@@ -545,7 +546,7 @@ class AppConfig {
       deleteConfirmEnabled:
           _jsonBool(json['delete_confirm_enabled'], null, true),
       drawerAnimSpeed: _parseDrawerAnimSpeed(
-          json['drawer_anim_speed'], DrawerAnimSpeed.comfortable),
+          json['drawer_anim_speed'], DrawerAnimSpeed.fast),
       defaultHomePage: _parseDefaultHomePage(
           json['default_home_page'], DefaultHomePage.gallery),
       galleryLayout: _parseHomeLayout(

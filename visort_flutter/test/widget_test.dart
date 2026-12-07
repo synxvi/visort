@@ -1,9 +1,12 @@
 // 配置模型单元测试 —— 验证 W1 核心数据结构
 // 验证：默认值、JSON 往返、normalize 校验规则、profile 增删
 
+import 'dart:ui' show Locale;
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:visort_flutter/core/config/models.dart';
 import 'package:visort_flutter/core/config/profiles_service.dart';
+import 'package:visort_flutter/core/i18n/i18n.dart' show resolveLanguage;
 
 void main() {
   group('AppConfig 默认值', () {
@@ -21,6 +24,61 @@ void main() {
       expect(p.actionKeys.undo, 'Z');
       expect(p.actionKeys.delete, 'X');
       expect(p.actionKeys.skip, 'C');
+    });
+
+    // 出厂默认值清单（2026-12-07 用户核对定稿）。改默认值必须同步改这里——
+    // 默认值散在构造参数与 fromJson 兜底两处，没有集中对照时漂了没人知道
+    // （抽屉动画「清单写快速、代码是舒适」即此）。
+    test('出厂默认值清单：defaults 与缺键旧 JSON 的兜底一致', () {
+      // 相册页 / Sort 页：网格、3 列、名称升序。图片浏览器：网格、4 列、
+      // 创建日期降序。回收站按删除日期降序、收藏按收藏日期降序，都是 4 列。
+      // 设置：默认首页相册页、抽屉动画快速、删除提醒/图片信息索引/空闲
+      // 预缓存打开、缓存配额 512MB。
+      void expectDefaults(AppConfig c) {
+        expect(c.language, 'system');
+        expect(c.galleryLayout, HomeLayout.grid);
+        expect(c.galleryGridColumns, 3);
+        expect(c.homeLayout, HomeLayout.grid);
+        expect(c.homeGridColumns, 3);
+        expect(c.albumSortBy, SortBy.name);
+        expect(c.albumSortAsc, isTrue);
+        expect(c.photoTimelineView, isFalse); // false = 沉浸网格
+        expect(c.photoGridColumns, 4);
+        expect(c.photoSortBy, SortBy.dateCreated);
+        expect(c.photoSortAsc, isFalse);
+        expect(c.trashSortBy, SortBy.dateTrashed);
+        expect(c.trashSortAsc, isFalse);
+        expect(c.trashGridColumns, 4);
+        expect(c.favSortBy, SortBy.dateFavorited);
+        expect(c.favSortAsc, isFalse);
+        expect(c.favoritesGridColumns, 4);
+        expect(c.defaultHomePage, DefaultHomePage.gallery);
+        expect(c.drawerAnimSpeed, DrawerAnimSpeed.fast);
+        expect(c.deleteConfirmEnabled, isTrue);
+        expect(c.mlIndexEnabled, isTrue);
+        expect(c.precacheEnabled, isTrue);
+        expect(c.precacheQuotaMb, 512);
+      }
+
+      expectDefaults(AppConfig.defaults());
+      // 升级用户的旧 JSON 不含后加的键 → 逐键回退，须与出厂默认一致。
+      expectDefaults(AppConfig.fromJson({
+        'active_profile': 'Default',
+        'profiles': {'Default': <String, dynamic>{}},
+      }));
+    });
+
+    test('语言首启决断：中文系统→中文，其余→英文兜底；落定后不再跟随', () {
+      final binding = TestWidgetsFlutterBinding.ensureInitialized();
+      final dispatcher = binding.platformDispatcher;
+      // 测试环境系统语言默认 en_US。
+      expect(resolveLanguage('system'), 'en');
+      dispatcher.localeTestValue = const Locale('zh', 'CN');
+      addTearDown(dispatcher.clearLocaleTestValue);
+      expect(resolveLanguage('system'), 'zh');
+      // 已落定（zh/en）的原样返回，不看系统语言。
+      expect(resolveLanguage('en'), 'en');
+      expect(resolveLanguage('zh'), 'zh');
     });
   });
 
