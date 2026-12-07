@@ -186,6 +186,16 @@ class InheritedDetailPageState extends InheritedWidget {
   /// photoId 匹配防串页；时间窗防陈旧重放。
   final DoubleTapIntentHolder doubleTapIntent;
 
+  /// [visort 追加] 沉浸切换的落地（DetailPage State 注入）：切
+  /// [enableFullScreenNotifier] 并【同帧】请求/恢复系统栏。
+  ///
+  /// ente 原版在此直接切 notifier，进沉浸时延迟 200ms 才隐藏系统栏——真机
+  /// 观感是「顶栏先收完，状态栏过一会儿才收」（2026-12 用户反馈）。延迟
+  /// 是为了避开「系统栏动画开始的一刻 insets 即变 0 → 还在滑出的栏高度
+  /// 塌陷」；该问题改由栏位安全区过渡期冻结解决（DetailPage
+  /// `_chromeInsetsFrozen`），故不再延迟，栏动画与系统栏动画同窗启动。
+  final ValueChanged<bool> onApplyFullScreen;
+
   InheritedDetailPageState({
     super.key,
     required super.child,
@@ -199,6 +209,7 @@ class InheritedDetailPageState extends InheritedWidget {
     required this.zoomTransformNotifier,
     required this.pageScrollingNotifier,
     required this.doubleTapIntent,
+    required this.onApplyFullScreen,
     this.onImageTap,
   });
 
@@ -237,17 +248,7 @@ class InheritedDetailPageState extends InheritedWidget {
     if (enableFullScreenNotifier.value == shouldEnable) {
       return;
     }
-    enableFullScreenNotifier.value = shouldEnable;
-    if (shouldEnable) {
-      Future.delayed(const Duration(milliseconds: 200), () {
-        // 竞态守卫:延迟期间页面已 pop(dispose 已把 notifier 复位为 false)
-        // → 不再进沉浸,否则会在网格上凭空隐藏手势条(真机实测残留)。
-        if (!enableFullScreenNotifier.value) return;
-        SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
-      });
-    } else {
-      restoreEdgeToEdgeBars();
-    }
+    onApplyFullScreen(shouldEnable);
   }
 
   @override

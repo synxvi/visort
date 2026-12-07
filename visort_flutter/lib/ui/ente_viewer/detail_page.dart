@@ -4,7 +4,9 @@
 //   - PageView.builder + FastScrollPhysics(speedFactor:4) 翻页惯性
 //   - HeroMode(enabled: index == selectedIndex)：只有当前页启 Hero
 //   - 缩放中禁用翻页（shouldDisableScroll → NeverScrollableScrollPhysics）
-//   - 全屏切换：顶/底栏/缩略图条 AnimatedOpacity 200ms 淡出（enableFullScreenNotifier）
+//   - 全屏切换：顶/底栏/缩略图条 AnimatedSlide + AnimatedOpacity 滑出淡出
+//     （enableFullScreenNotifier）；单击切换沉浸时与系统栏动画同窗启动、
+//     时长曲线对齐系统栏（见 _kSysBarHideDuration），缩放联动保持 ente 200ms
 //   - 删除补位 jumpToPage + 缩略图条手动同步
 //   - 上滑详情（onSwipeUp → 详情面板）
 //
@@ -74,8 +76,27 @@ const double _kDetailInitial = 0.5;
 /// 图片上推量 = 面板像素高度 × 此系数。0.5 使图片居中主体落在面板上方可见区。
 const double _kImagePushFactor = 0.5;
 
-/// 顶/底栏显隐动画时长（曲线分离见 _buildTopBar/_buildBottomOverlay）。
+/// 顶/底栏显隐动画时长（缩放联动专用：系统栏不动，ente 原值；曲线分离见
+/// _buildTopBar/_buildBottomOverlay）。单击切换沉浸改用下方逐向对齐系统栏
+/// 的时长（_chromeAnimDuration）。
 const Duration _kChromeAnimDuration = Duration(milliseconds: 200);
+
+/// 【与系统栏动画同窗】单击切换沉浸时栏位滑动的时长，逐向对齐系统栏的
+/// 系统动画：sticky 沉浸（manual + overlays: []）下状态栏/导航栏是【平移】
+/// 出/入屏、不淡出，时长 hide 340ms / show 275ms（AOSP
+/// InsetsController.InternalAnimationControlListener，Android 11~16 未变）。
+/// 系统栏动画的时长 App 改不了，只能让栏位向它对齐——原先栏位 200ms 先
+/// 收完、系统栏 200ms 后才起步，观感是「顶栏收完，状态栏过一会儿才收」。
+const Duration _kSysBarHideDuration = Duration(milliseconds: 340);
+const Duration _kSysBarShowDuration = Duration(milliseconds: 275);
+
+/// 同上，系统栏平移的插值曲线 PathInterpolator(0.4, 0, 0.2, 1)。
+const Curve _kSysBarCurve = Cubic(0.4, 0, 0.2, 1);
+
+/// 退出沉浸后栏位安全区解冻的余量（叠加在 [_kSysBarShowDuration] 上，见
+/// _chromeInsetsFrozen doc）：覆盖系统栏显示动画的启动延迟（平台通道 +
+/// 与系统侧往返数帧）。
+const Duration _kChromeInsetsThawSlack = Duration(milliseconds: 150);
 
 // ─────────────── 底栏缩略图条(filmstrip)：常量在 filmstrip.dart ───────────────
 // 行为/布局/动画全部封装在 Filmstrip 组件（锚点式布局 + 变格宽 28/43.5 +
@@ -153,6 +174,45 @@ class _DetailPageState extends ConsumerState<DetailPage>
 
   final ValueNotifier<bool> enableFullScreenNotifier = ValueNotifier(false);
   final ValueNotifier<bool> isZoomedNotifier = ValueNotifier(false);
+
+  /// 【本次栏显隐是否与系统栏动画同窗】true = 单击切换沉浸（系统栏在动）
+  /// → 滑动时长/曲线取 [_kSysBarHideDuration]/[_kSysBarShowDuration] +
+  /// [_kSysBarCurve]；false = 缩放联动（系统栏不动）→ ente 原 200ms /
+  /// easeOutCubic。由实际切 notifier 的那条路径在切之前置位，栏组件 build
+  /// 时读取（_chromeAnimDuration / _chromeSlideCurve）。
+  bool _chromeFollowsSystemBars = false;
+
+  /// 【过渡期冻结栏位安全区】非 null = 冻结中：栏组件读到的 viewPadding
+  /// 被 max(实时值, 冻结值) 替换（_freezeChromeInsets）。
+  ///
+  /// 为什么必须冻结：Android 11+ 系统栏动画【开始的一刻】insets 就报终态
+  ///（隐藏期间 getInsets(systemBars()) 恒 0）。沉浸与系统栏同帧启动后，
+  /// 顶栏（高 56 + 状态栏 inset）会在滑出途中因 inset 归零而变矮——位移是
+  /// 自身高度的比例（AnimatedSlide），高度一变整条栏跟着跳。ente 原版靠
+  /// 「延迟 200ms 等栏收完再动系统栏」绕开；现在改为栏位钉住进入前的
+  /// inset，滑出全程高度不变。退场同理：系统栏显示动画开始前实时值还是
+  /// 0，直接用的话顶栏先矮后高。
+  ///
+  /// 解冻：退场后 [_kSysBarShowDuration] + 余量定时清空（届时系统栏动画
+  /// 必然结束、实时值已回来，max 本就等于实时值，切换无跳变）。定时兜底
+  /// 不依赖「等实时值回来」——系统栏因故没恢复（实时值一直是 0）也不会把
+  /// 冻结值永久钉住。冻结期间转屏由尺寸守卫作废（_freezeChromeInsets）。
+  final ValueNotifier<EdgeInsets?> _chromeInsetsFrozen = ValueNotifier(null);
+
+  /// 解冻定时器（见上）；切 notifier 边沿会取消重排。
+  Timer? _chromeThawTimer;
+
+  /// 最近一次栏组件 build 看到的实时 viewPadding / 屏幕逻辑尺寸（未冻结时
+  /// 才更新）——进沉浸那一刻系统栏尚未动，insets 就是完整的进入前值。在
+  /// build 里只写普通字段（不通知），避免在监听回调里向 MediaQuery 注册
+  /// 依赖。
+  EdgeInsets? _lastChromeInsets;
+  Size? _lastChromeSize;
+
+  /// 冻结时的屏幕逻辑尺寸：冻结期间尺寸变了（转屏/分屏）= 冻结值不再对应
+  /// 当前方向，作废（见 _freezeChromeInsets）。尺寸守卫的帧后清挂起标志。
+  Size? _chromeFrozenSize;
+  bool _chromeThawScheduled = false;
 
   /// 【当前页真放大态】当前页图片处于放大态（scaleState == zoomedIn，由
   /// 当前页 ZoomableImage 上报）——轻扫翻页速度通道（PageSettleTakeOver
@@ -367,6 +427,9 @@ class _DetailPageState extends ConsumerState<DetailPage>
     // 沉浸模式：进入缩放（双击/双指放大）→ 隐藏顶/底栏/缩略图条；
     // 退出缩放 → 恢复进入前的显示状态（手动全屏过则保持全屏）。
     isZoomedNotifier.addListener(_onZoomedForImmersive);
+    // 栏显隐边沿 → 栏位安全区冻结/解冻（所有切换路径共用，见
+    // _chromeInsetsFrozen doc）。
+    enableFullScreenNotifier.addListener(_onChromeFullScreenChanged);
     // 条重预取延迟门：push 首帧 Filmstrip 初始可见带 ~24 item 同帧 build，
     // 每项最多 5 个 precache（large/full/96）与 DetailPage 整树构建、Hero
     // 飞行首帧同帧竞争（真机帧数据：飞行首帧 build 83ms）。300ms 后放行
@@ -713,6 +776,9 @@ class _DetailPageState extends ConsumerState<DetailPage>
     // 此处兜底（如直接 remove 路由的场景）。
     _evictViewedViewerCache();
     isZoomedNotifier.removeListener(_onZoomedForImmersive);
+    enableFullScreenNotifier.removeListener(_onChromeFullScreenChanged);
+    _chromeThawTimer?.cancel();
+    _chromeInsetsFrozen.dispose();
     _pageController.removeListener(_onPageScroll);
     if (_scrollingListenerAttached && _pageController.hasClients) {
       _pageController.position.isScrollingNotifier
@@ -745,20 +811,121 @@ class _DetailPageState extends ConsumerState<DetailPage>
   bool? _fullscreenBeforeZoom;
 
   /// 沉浸模式联动（isZoomedNotifier → enableFullScreenNotifier）。
+  ///
+  /// 本路径【不动系统栏】（只收/放栏位），栏动画保持 ente 原 200ms：实际
+  /// 切 notifier 时清 _chromeFollowsSystemBars。不切的分支不清——单击沉浸
+  /// → 放大 → 缩回不换沉浸态，之后开详情面板强制退沉浸时系统栏仍在恢复，
+  /// 那次栏回位仍需对齐系统栏。
   void _onZoomedForImmersive() {
     if (!mounted) return;
     if (isZoomedNotifier.value) {
       _fullscreenBeforeZoom ??= enableFullScreenNotifier.value;
       if (!enableFullScreenNotifier.value) {
+        _chromeFollowsSystemBars = false;
         enableFullScreenNotifier.value = true;
       }
     } else {
       final restore = _fullscreenBeforeZoom ?? false;
       _fullscreenBeforeZoom = null;
       if (enableFullScreenNotifier.value != restore) {
+        _chromeFollowsSystemBars = false;
         enableFullScreenNotifier.value = restore;
       }
     }
+  }
+
+  /// 单击切换沉浸的落地（InheritedDetailPageState.onApplyFullScreen）：栏
+  /// 动画与系统栏动画【同帧启动】，栏位时长/曲线向系统栏对齐。
+  void _applyImmersiveByUser(bool shouldEnable) {
+    if (enableFullScreenNotifier.value == shouldEnable) return;
+    _chromeFollowsSystemBars = true;
+    // 先切 notifier（触发 _onChromeFullScreenChanged 冻结栏位安全区——此刻
+    // 系统栏尚未动，实时 inset 即完整值），再同帧请求系统栏。
+    enableFullScreenNotifier.value = shouldEnable;
+    if (shouldEnable) {
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
+    } else {
+      restoreEdgeToEdgeBars();
+    }
+  }
+
+  /// enableFullScreenNotifier 边沿 → 栏位安全区冻结/解冻（机制与原因见
+  /// _chromeInsetsFrozen doc）。
+  void _onChromeFullScreenChanged() {
+    _chromeThawTimer?.cancel();
+    _chromeThawTimer = null;
+    if (!mounted) return;
+    if (enableFullScreenNotifier.value) {
+      // 解冻窗口内再次进沉浸：沿用既有冻结值。
+      if (_chromeInsetsFrozen.value == null) {
+        _chromeInsetsFrozen.value = _lastChromeInsets;
+        _chromeFrozenSize = _lastChromeSize;
+      }
+    } else {
+      _chromeThawTimer = Timer(
+        _kSysBarShowDuration + _kChromeInsetsThawSlack,
+        () {
+          _chromeThawTimer = null;
+          if (!mounted || enableFullScreenNotifier.value) return;
+          _chromeInsetsFrozen.value = null;
+        },
+      );
+    }
+  }
+
+  /// 栏位滑动/淡出的时长：与系统栏同窗时逐向对齐系统栏，否则 ente 原 200ms。
+  Duration _chromeAnimDuration(bool immersive) => _chromeFollowsSystemBars
+      ? (immersive ? _kSysBarHideDuration : _kSysBarShowDuration)
+      : _kChromeAnimDuration;
+
+  Curve get _chromeSlideCurve =>
+      _chromeFollowsSystemBars ? _kSysBarCurve : Curves.easeOutCubic;
+
+  /// 栏 Overlay 包一层 MediaQuery：冻结期把 viewPadding 换成
+  /// max(实时值, 冻结值)（见 [_chromeInsetsFrozen]）。非 RenderObject 包装，
+  /// 其内的 Positioned 照常落到 Stack 的 ParentData。未冻结时也保留这一层
+  ///（树形恒定）——按冻结与否在「直出 child / 包 MediaQuery」间切换会让
+  /// 整棵栏子树销毁重建，隐式动画状态全丢（同 _reinsertChromeAboveFlight
+  /// 注释里的坑）。
+  Widget _freezeChromeInsets(Widget child) =>
+      ValueListenableBuilder<EdgeInsets?>(
+        valueListenable: _chromeInsetsFrozen,
+        child: child,
+        builder: (context, frozen, child) {
+          final mq = MediaQuery.of(context);
+          final live = mq.viewPadding;
+          // 冻结期间转屏/分屏（尺寸变了）：冻结值是旧方向的安全区，再套到
+          // 新方向上会错 425ms 再跳一次——作废，本次过渡退回实时值（= 旧
+          // 行为）。build 期不能通知，帧后清。
+          final stale = frozen != null && mq.size != _chromeFrozenSize;
+          if (frozen == null || stale) {
+            _lastChromeInsets = live;
+            _lastChromeSize = mq.size;
+            if (stale) _scheduleChromeInsetsThaw();
+            return MediaQuery(data: mq, child: child!);
+          }
+          return MediaQuery(
+            data: mq.copyWith(
+              viewPadding: EdgeInsets.fromLTRB(
+                max(live.left, frozen.left),
+                max(live.top, frozen.top),
+                max(live.right, frozen.right),
+                max(live.bottom, frozen.bottom),
+              ),
+            ),
+            child: child!,
+          );
+        },
+      );
+
+  /// 冻结值作废（转屏守卫）：帧后清 [_chromeInsetsFrozen]，同帧去重。
+  void _scheduleChromeInsetsThaw() {
+    if (_chromeThawScheduled) return;
+    _chromeThawScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _chromeThawScheduled = false;
+      if (mounted) _chromeInsetsFrozen.value = null;
+    });
   }
 
   MsImageInfo? get _selectedFile => _fileAt(_selectedIndexNotifier.value);
@@ -782,19 +949,26 @@ class _DetailPageState extends ConsumerState<DetailPage>
       ),
       child: Material(
         type: MaterialType.transparency,
-        child: Stack(
-          children: [
-            // 底栏缩略图条（filmstrip）
-            _buildThumbLine(),
-            // 详情面板：z 序在底栏**后面**——滑入/滑出动画经过底栏区域时
-            // 被底栏遮住（"从底栏后面弹出/收回"），而非覆盖底栏。
-            if (_detailsOpen && _panelCtrl != null)
-              _buildPanelOverlay(_selectedFile),
-            // 顶栏
-            _buildTopBar(),
-            // 底栏（z 序最上）
-            _buildBottomOverlay(),
-          ],
+        // 过渡期冻结栏位安全区（_chromeInsetsFrozen）。Builder 让栏组件从
+        // 【冻结层内】的 context 读 viewPadding——State.context 在冻结层之外，
+        // 读到的是实时值。
+        child: _freezeChromeInsets(
+          Builder(
+            builder: (context) => Stack(
+              children: [
+                // 底栏缩略图条（filmstrip）
+                _buildThumbLine(context),
+                // 详情面板：z 序在底栏**后面**——滑入/滑出动画经过底栏区域时
+                // 被底栏遮住（"从底栏后面弹出/收回"），而非覆盖底栏。
+                if (_detailsOpen && _panelCtrl != null)
+                  _buildPanelOverlay(_selectedFile, context),
+                // 顶栏
+                _buildTopBar(),
+                // 底栏（z 序最上）
+                _buildBottomOverlay(),
+              ],
+            ),
+          ),
         ),
       ),
     );
@@ -837,6 +1011,8 @@ class _DetailPageState extends ConsumerState<DetailPage>
       zoomTransformNotifier: zoomTransformNotifier,
       pageScrollingNotifier: _pageScrolling,
       doubleTapIntent: _doubleTapIntent,
+      // 单击切换沉浸：栏动画与系统栏动画同帧启动（时长/曲线对齐系统栏）。
+      onApplyFullScreen: _applyImmersiveByUser,
       // 面板打开时点击图片区 → 收面板（而非切换全屏）。
       onImageTap: _detailsOpen ? _animateClose : null,
       child: PopScope(
@@ -1145,16 +1321,17 @@ class _DetailPageState extends ConsumerState<DetailPage>
                   return IgnorePointer(
                     ignoring: isFullScreen || topVis < 0.5,
                     // 曲线分离（aves entry_viewer_stack 同思路）：顶栏上滑
-                    // 滑入/出（easeOutCubic）+ 淡入淡出（easeOutQuad），
-                    // 比纯 fade 有方向感；底栏对应用 scale（防位移感）。
+                    // 滑入/出 + 淡入淡出（easeOutQuad），比纯 fade 有方向感；
+                    // 底栏对应用 scale（防位移感）。滑动曲线：缩放联动
+                    // easeOutCubic，单击沉浸对齐系统栏平移曲线（与状态栏同步）。
                     child: AnimatedSlide(
                       offset: isFullScreen ? const Offset(0, -1) : Offset.zero,
-                      duration: _kChromeAnimDuration,
-                      curve: Curves.easeOutCubic,
+                      duration: _chromeAnimDuration(isFullScreen),
+                      curve: _chromeSlideCurve,
                       child: AnimatedOpacity(
-                        // 全屏切换 200ms 淡出（ente）；extent 联动同步系数（topVis）。
+                        // extent 联动同步系数（topVis）。
                         opacity: isFullScreen ? 0 : 1,
-                        duration: _kChromeAnimDuration,
+                        duration: _chromeAnimDuration(isFullScreen),
                         curve: Curves.easeOutQuad,
                         child: Opacity(
                           opacity: topVis,
@@ -1269,16 +1446,15 @@ class _DetailPageState extends ConsumerState<DetailPage>
                 final hidden = isFullScreen;
                 return IgnorePointer(
                   ignoring: hidden,
-                  // 底栏向下滑出（与顶栏上滑对称，easeOutCubic）：
-                  // 曾试 scale 0.96 缩小淡出，缩小后的黑色小矩形观感差，
-                  // 滑出屏外更干净。
+                  // 底栏向下滑出（与顶栏上滑对称）：曾试 scale 0.96 缩小淡出，
+                  // 缩小后的黑色小矩形观感差，滑出屏外更干净。
                   child: AnimatedSlide(
                     offset: hidden ? const Offset(0, 1) : Offset.zero,
-                    duration: _kChromeAnimDuration,
-                    curve: Curves.easeOutCubic,
+                    duration: _chromeAnimDuration(hidden),
+                    curve: _chromeSlideCurve,
                     child: AnimatedOpacity(
                       opacity: hidden ? 0 : 1,
-                      duration: _kChromeAnimDuration,
+                      duration: _chromeAnimDuration(hidden),
                       curve: Curves.easeOutQuad,
                       child: Container(
                         color: Colors.black,
@@ -1387,7 +1563,8 @@ class _DetailPageState extends ConsumerState<DetailPage>
 
   // ─────────────── 底栏缩略图条（Filmstrip 组件，见 filmstrip.dart） ───────────────
 
-  Widget _buildThumbLine() {
+  /// [context]：栏 Overlay 冻结层内的 context（见 _buildChromeOverlay）。
+  Widget _buildThumbLine(BuildContext context) {
     final bottomInset = MediaQuery.viewPaddingOf(context).bottom;
     return Positioned(
       bottom: _kBottomChromeHeight + bottomInset,
@@ -1435,8 +1612,8 @@ class _DetailPageState extends ConsumerState<DetailPage>
                               _kThumbLineHeight,
                         )
                       : Offset.zero,
-                  duration: _kChromeAnimDuration,
-                  curve: Curves.easeOutCubic,
+                  duration: _chromeAnimDuration(isFullScreen),
+                  curve: _chromeSlideCurve,
                   child: Transform.translate(
                     offset: Offset(0, dy),
                     child: Opacity(
@@ -2530,7 +2707,11 @@ class _DetailPageState extends ConsumerState<DetailPage>
   ///
   /// 手势分层:内容区(ListView)滚内容;内容滚到顶后继续下拉 → OverscrollNotification
   /// → 收回面板(见 [_handlePanelContentScroll]);顶部把手条可随时直接拖面板。
-  Widget _buildPanelOverlay(MsImageInfo? info) {
+  ///
+  /// [context]：栏 Overlay 冻结层内的 context——沉浸态开面板会强制退沉浸
+  /// （系统栏恢复动画在跑、实时 inset 尚为 0），锚点 barH 必须取冻结值，
+  /// 否则面板先压在导航栏区、inset 回来时再跳一下。
+  Widget _buildPanelOverlay(MsImageInfo? info, BuildContext context) {
     if (info == null) return const SizedBox.shrink();
     final mq = MediaQuery.of(context);
     final barH = _kBottomChromeHeight + mq.viewPadding.bottom;
