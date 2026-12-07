@@ -113,6 +113,12 @@ class PhotoViewGestureRecognizer extends ScaleGestureRecognizer {
   /// 手势基线双指间距（span）：多指声明的「真捏合」判定基线。
   double _gestureStartSpan = 0;
 
+  /// 各指针按下位置：[多指抢跑防线]（[_decideIfWeAcceptEvent] 的
+  /// PointerDownEvent 分支）估计 Scrollable 侧 slop 累加量用。与
+  /// [_pointerLocations] 同生命周期维护（按下加入 / 抬起移除 / 新序列清空 /
+  /// 让位同步移除）。
+  Map<int, Offset> _pointerDowns = <int, Offset>{};
+
   bool ready = true;
   int _ar2Logged = 0;
 
@@ -153,6 +159,7 @@ class PhotoViewGestureRecognizer extends ScaleGestureRecognizer {
       _yielded = false;
       _declared = false;
       _pointerLocations = <int, Offset>{};
+      _pointerDowns = <int, Offset>{};
       _gestureStartPoint = null;
     }
     super.addAllowedPointer(event);
@@ -170,6 +177,7 @@ class PhotoViewGestureRecognizer extends ScaleGestureRecognizer {
     // 残留死指针位置构成假 span——虽被 _yielded 挡住不参与判定，属
     // 脏状态（审查 P2：多指让位场景的隐患源头），一行根除。
     _pointerLocations.remove(pointer);
+    _pointerDowns.remove(pointer);
     _yielded = true;
     super.rejectGesture(pointer);
   }
@@ -212,8 +220,10 @@ class PhotoViewGestureRecognizer extends ScaleGestureRecognizer {
       _pointerLocations[event.pointer] = event.position;
     } else if (event is PointerDownEvent) {
       _pointerLocations[event.pointer] = event.position;
+      _pointerDowns[event.pointer] = event.position;
     } else if (event is PointerUpEvent || event is PointerCancelEvent) {
       _pointerLocations.remove(event.pointer);
+      _pointerDowns.remove(event.pointer);
     }
 
     _initialFocalPoint = _currentFocalPoint;
@@ -230,6 +240,35 @@ class PhotoViewGestureRecognizer extends ScaleGestureRecognizer {
 
   void _decideIfWeAcceptEvent(PointerEvent event) {
     if (event is PointerDownEvent) {
+      // 【多指抢跑防线】（2026-12-07「放大后双指捏合变成翻页」根因）：非首指
+      // 按下的瞬间，若在先指针已带【水平净位移】超半 slop 而我们仍未声明，
+      // 立即锁定——多指 = 缩放意图。
+      // 为什么会悬置到此刻：在先指针的位移若朝贴边外方向（shouldMove=false）
+      // 或图片未放大，单指路径不声明；Scrollable 的 drag recognizer 却把这
+      // 段位移累加进自己的 slop 判定，且【不随新指按下重置】（SDK monodrag
+      // handleEvent：未裁决态累加所有指针的带符号主轴位移）。我们的多指
+      // 声明要等间距变化 >8px，而间距基线此刻才建——其后 8px 的途中
+      // Scrollable 只需再凑 (18 − 抢跑量)px：抢跑量 ∈ (9,18) 时它恒先过线
+      // = 捏合被判成翻页（放大态贴边 + 首指先滑一下再落二指，用户反馈）。
+      // 只在【新指按下这一拍】判一次：多指期间逐帧判会把「贴边双指同向拖
+      // 动翻页」（间距不变、净位移增长）也判成缩放——那是有意保留的既有
+      // 语义。阈值取半 slop 与单指 overSlop 同源：未触发 = 抢跑量 ≤9px，
+      // 其后间距变化 8px 内 Scrollable 至多累到 17px < 18，我们的 8px
+      // 门槛恒先到。
+      if (_pointerLocations.length > 1 && !_declared) {
+        var rivalTravel = 0.0;
+        for (final entry in _pointerLocations.entries) {
+          final down = _pointerDowns[entry.key] ?? entry.value;
+          rivalTravel += entry.value.dx - down.dx;
+        }
+        if (rivalTravel.abs() >
+            computeHitSlop(event.kind, gestureSettings) * 0.5) {
+          debugPrint(
+              '[AR] late-pointer-accept rival=${rivalTravel.toStringAsFixed(1)} '
+              'n=${_pointerLocations.length}');
+          resolve(GestureDisposition.accepted);
+        }
+      }
       // 按下基线（_updateDistances 已算出含本指针的焦点）：slop 竞争与
       // Scrollable 的 drag recognizer 同基线——首 move 才记会晚 1-2 帧位
       // 移，累计恒小 → PageView 先过 slop 先声明 = 图内平移被抢走。

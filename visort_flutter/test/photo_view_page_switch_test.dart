@@ -8,6 +8,9 @@
 // - 图内拖动（未贴边）→ recognizer accept → 平移图片，PageView 不动。
 // - X 贴边外拖 → resolve(rejected) 让位 → PageView 的 drag recognizer
 //   赢 arena → 原生滚动（offset 变化）。
+// - 多指抢跑防线（文件末尾一组）：贴边态首指预滑 9~18px 后加二指捏合，
+//   PageView 的 slop 累加器带抢跑量先过线——fork 在非首指按下瞬间立即
+//   锁定（缩放意图），同向拖动翻页的既有语义不变。
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -685,4 +688,283 @@ void main() {
     expect(pageController.offset, 0.0,
         reason: '垂直主导手势（上滑面板）不得被水平速度通道翻页');
   });
+
+  // ─────────────── 【多指抢跑防线】（2026-12-07）───────────────
+  // 「放大后双指捏合变成翻页」回归。PageView 的 drag recognizer 在未裁决态
+  // 累加【所有指针】的带符号水平位移，且不随新指按下重置（SDK monodrag
+  // handleEvent）。贴边态下首指预滑 9~18px 我们不声明（单指路径被贴边挡
+  // 住），二指落下后捏合，PageView 带着抢跑量先过 18px = 捏合被判成翻页。
+  // 修复：非首指按下瞬间，在先指针水平净位移已超半 slop → 立即锁定（fork
+  // _decideIfWeAcceptEvent 的 PointerDownEvent 分支）。
+
+  /// 放大 + 平移到右边界（position.dx=-350）：X 贴边态——再向左拖 = 贴边
+  /// 外拖，fork 单指路径不声明（多指抢跑防线的触发前提）。
+  Future<void> zoomAndPanToRightEdge(
+    WidgetTester tester,
+    PhotoViewController controller,
+    PhotoViewScaleStateController scaleStateController,
+  ) async {
+    await doubleTapZoom(tester,
+        controller: controller, scaleStateController: scaleStateController);
+    final g = await tester.startGesture(const Offset(400, 300));
+    for (var i = 0; i < 8; i++) {
+      await g.moveBy(const Offset(-50, 0)); // 总 -400：图内 -350 + 贴边溢出
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    await g.up();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(controller.position.dx, lessThanOrEqualTo(-349),
+        reason: '前置自检：图片应已贴右边界');
+  }
+
+  double pageOffset(PageController pageController) =>
+      pageController.hasClients ? pageController.offset : 0.0;
+
+  testWidgets('放大贴边 + 首指预滑14px + 二指捏合 → 立即锁定缩放，PageView 不动（多指抢跑回归）',
+      (tester) async {
+    tester.view.physicalSize = const Size(800, 600);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final pageController = PageController();
+    final controller = PhotoViewController();
+    final scaleStateController = PhotoViewScaleStateController();
+    await tester.pumpWidget(buildApp(
+      pageController: pageController,
+      controller: controller,
+      scaleStateController: scaleStateController,
+      flingTakeOver: false, // 与 detail_page 放大态一致（速度通道关闭）
+    ));
+    await tester.pump(const Duration(milliseconds: 300));
+    await zoomAndPanToRightEdge(tester, controller, scaleStateController);
+
+    // 首指朝贴边外方向（左）预滑 14px：半 slop(9) < 14 < PageView slop(18)
+    // ——修复前双方悬置，而 PageView 累加器已带 -14。
+    final gA = await tester.startGesture(const Offset(400, 300));
+    await gA.moveBy(const Offset(-14, 0));
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(pageOffset(pageController), 0.0, reason: '前置自检：预滑未过 PageView slop');
+
+    // 二指落下：防线在此刻判定（抢跑量 14 > 半 slop）→ fork 立即锁定。
+    final gB = await tester.startGesture(const Offset(520, 300));
+    await tester.pump(const Duration(milliseconds: 16));
+
+    // 捏合：二指向左每步 2px。修复前 PageView 累计 -14-6=-20 于第 3 步
+    // 过线翻页（间距变化仅 6px，我们的 8px 门槛未到）。
+    for (var i = 0; i < 5; i++) {
+      await gB.moveBy(const Offset(-2, 0));
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    final offsetDuringDrag = pageOffset(pageController);
+    final scaleDuringDrag = controller.scale!;
+    await gA.up();
+    await gB.up();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(offsetDuringDrag, 0.0, reason: '捏合不得被 PageView 抢成翻页');
+    expect(scaleDuringDrag, closeTo(1500 * 124 / 134, 1.0),
+        reason: '捏合生效：间距 134→124（首指已滑至 386），1500 同比缩至 1388');
+  });
+
+  testWidgets('放大贴边 + 首指不预滑 + 二指捏合 → 8px 间距门槛先到，正常缩放不翻页',
+      (tester) async {
+    tester.view.physicalSize = const Size(800, 600);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final pageController = PageController();
+    final controller = PhotoViewController();
+    final scaleStateController = PhotoViewScaleStateController();
+    await tester.pumpWidget(buildApp(
+      pageController: pageController,
+      controller: controller,
+      scaleStateController: scaleStateController,
+      flingTakeOver: false,
+    ));
+    await tester.pump(const Duration(milliseconds: 300));
+    await zoomAndPanToRightEdge(tester, controller, scaleStateController);
+
+    final gA = await tester.startGesture(const Offset(400, 300));
+    final gB = await tester.startGesture(const Offset(520, 300));
+    await tester.pump(const Duration(milliseconds: 16));
+    for (var i = 0; i < 5; i++) {
+      await gB.moveBy(const Offset(-2, 0));
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    final offsetDuringDrag = pageOffset(pageController);
+    final scaleDuringDrag = controller.scale!;
+    await gA.up();
+    await gB.up();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(offsetDuringDrag, 0.0,
+        reason: '无抢跑量时 fork 的 8px 间距门槛先于 PageView 18px');
+    // 比例从声明帧的上一帧间距起算（基类 _initialSpan 是上一事件值），
+    // 只断言方向不断言具体倍数。
+    expect(scaleDuringDrag, lessThan(1500), reason: '捏合生效');
+  });
+
+  testWidgets('放大贴边 + 首指预滑3px（未过半slop）+ 二指同向拖动 → 仍让位翻页（同向拖动语义保持）',
+      (tester) async {
+    tester.view.physicalSize = const Size(800, 600);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final pageController = PageController();
+    final controller = PhotoViewController();
+    final scaleStateController = PhotoViewScaleStateController();
+    await tester.pumpWidget(buildApp(
+      pageController: pageController,
+      controller: controller,
+      scaleStateController: scaleStateController,
+      flingTakeOver: false,
+    ));
+    await tester.pump(const Duration(milliseconds: 300));
+    await zoomAndPanToRightEdge(tester, controller, scaleStateController);
+
+    // 首指微滑 3px（≤ 半 slop，防线不触发）后二指落下，两指同向左拖
+    //（间距不变、净位移增长）：贴边态既有语义 = PageView 翻页。
+    // 步长 3px 交替：对齐真机两指事件交错粒度——单步超过 8px 间距门槛的
+    // "同向拖动"在逐事件视角下就是一次捏合（既有判定，非本组主题）。
+    final gA = await tester.startGesture(const Offset(400, 300));
+    await gA.moveBy(const Offset(-3, 0));
+    await tester.pump(const Duration(milliseconds: 16));
+    final gB = await tester.startGesture(const Offset(520, 300));
+    await tester.pump(const Duration(milliseconds: 16));
+    for (var i = 0; i < 12; i++) {
+      await gA.moveBy(const Offset(-3, 0));
+      await gB.moveBy(const Offset(-3, 0));
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    final offsetDuringDrag = pageOffset(pageController);
+    final scaleDuringDrag = controller.scale!;
+    await gA.up();
+    await gB.up();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(offsetDuringDrag, greaterThan(0),
+        reason: '贴边双指同向拖动 = 既有翻页语义，防线不得改变');
+    expect(scaleDuringDrag, closeTo(1500, 0.5), reason: '间距不变不缩放');
+  });
+
+  testWidgets('放大贴边 + 首指预滑14px + 二指落下后同向拖动 → 已锁定缩放，不翻页（防线的行为边界）',
+      (tester) async {
+    tester.view.physicalSize = const Size(800, 600);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final pageController = PageController();
+    final controller = PhotoViewController();
+    final scaleStateController = PhotoViewScaleStateController();
+    await tester.pumpWidget(buildApp(
+      pageController: pageController,
+      controller: controller,
+      scaleStateController: scaleStateController,
+      flingTakeOver: false,
+    ));
+    await tester.pump(const Duration(milliseconds: 300));
+    await zoomAndPanToRightEdge(tester, controller, scaleStateController);
+
+    // 防线的代价边界：首指已预滑过半 slop 再加二指 = 缩放意图，即便其后
+    // 两指同向拖动也不再翻页（此前会翻）。
+    final gA = await tester.startGesture(const Offset(400, 300));
+    await gA.moveBy(const Offset(-14, 0));
+    await tester.pump(const Duration(milliseconds: 16));
+    final gB = await tester.startGesture(const Offset(520, 300));
+    await tester.pump(const Duration(milliseconds: 16));
+    for (var i = 0; i < 4; i++) {
+      await gA.moveBy(const Offset(-15, 0));
+      await gB.moveBy(const Offset(-15, 0));
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    final offsetDuringDrag = pageOffset(pageController);
+    await gA.up();
+    await gB.up();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(offsetDuringDrag, 0.0,
+        reason: '首指预滑过半 slop 后加二指：手势归 fork，PageView 不滚');
+    expect(controller.scale, closeTo(1500, 0.5), reason: '间距不变不缩放');
+  });
+
+  testWidgets('未放大 + 首指预滑14px + 二指落下后张开 → 放大生效不翻页', (tester) async {
+    tester.view.physicalSize = const Size(800, 600);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final pageController = PageController();
+    final controller = PhotoViewController();
+    final scaleStateController = PhotoViewScaleStateController();
+    await tester.pumpWidget(buildApp(
+      pageController: pageController,
+      controller: controller,
+      scaleStateController: scaleStateController,
+    ));
+    await tester.pump(const Duration(milliseconds: 300));
+
+    // initial 态（600）：图未放大，单指路径恒不声明——首指滑 14px 同样
+    // 给 PageView 留下抢跑量，二指张开（首指向左 10px）时其累计
+    // -14-10=-24 过线翻页（修复前）。
+    final gA = await tester.startGesture(const Offset(400, 300));
+    await gA.moveBy(const Offset(-14, 0));
+    await tester.pump(const Duration(milliseconds: 16));
+    final gB = await tester.startGesture(const Offset(520, 300));
+    await tester.pump(const Duration(milliseconds: 16));
+    for (var i = 0; i < 5; i++) {
+      await gA.moveBy(const Offset(-2, 0));
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    final offsetDuringDrag = pageOffset(pageController);
+    final scaleDuringDrag = controller.scale!;
+    await gA.up();
+    await gB.up();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(offsetDuringDrag, 0.0, reason: '二指张开 = 缩放意图，不得翻页');
+    expect(scaleDuringDrag, closeTo(600 * 144 / 134, 1.0),
+        reason: '张开生效：间距 134→144（首指已滑至 386），600 同比放大至 644.8');
+  });
+
+  testWidgets('放大贴边 + 首指外拖已让位（>18px）+ 二指加入 → 翻页继续，不异常', (tester) async {
+    tester.view.physicalSize = const Size(800, 600);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final pageController = PageController();
+    final controller = PhotoViewController();
+    final scaleStateController = PhotoViewScaleStateController();
+    await tester.pumpWidget(buildApp(
+      pageController: pageController,
+      controller: controller,
+      scaleStateController: scaleStateController,
+      flingTakeOver: false,
+    ));
+    await tester.pump(const Duration(milliseconds: 300));
+    await zoomAndPanToRightEdge(tester, controller, scaleStateController);
+
+    // 首指外拖 30px：PageView 已赢（单指贴边外拖翻页，既有语义），fork
+    // 已让位（_yielded）。二指此刻加入：防线不得复活 fork（handleEvent
+    // 入口 _yielded 静默），PageView 继续跟手。
+    final gA = await tester.startGesture(const Offset(400, 300));
+    await gA.moveBy(const Offset(-30, 0));
+    await tester.pump(const Duration(milliseconds: 16));
+    final gB = await tester.startGesture(const Offset(520, 300));
+    await tester.pump(const Duration(milliseconds: 16));
+    await gB.moveBy(const Offset(-20, 0));
+    await tester.pump(const Duration(milliseconds: 16));
+    final offsetDuringDrag = pageOffset(pageController);
+    await gA.up();
+    await gB.up();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(offsetDuringDrag, greaterThan(0), reason: '已让位的翻页手势不因二指加入中断');
+    expect(controller.scale, closeTo(1500, 0.5));
+  });
+
 }
