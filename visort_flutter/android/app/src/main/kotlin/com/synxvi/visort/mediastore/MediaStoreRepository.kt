@@ -1215,6 +1215,8 @@ class MediaStoreRepository(private val context: Context) {
     /// 预缓存进度统计（设置页进度行数据源，一次查询全给齐）：
     ///   - cached：`visort_full/{targetWidth}` 目录的文件数（已缓存张数）
     ///   - total：全库（含回收站）、非 GIF 图片总数（应缓存目标）
+    ///   - smallExempt/gifCount/trashedCount：明细面板的组成数（小图豁免 /
+    ///     GIF / 回收站），trashedCount 与 total 同族（非 GIF、MATCH_ONLY）
     ///   - full/thumb：磁盘占用字节数（与 [imageCacheBytes] 同源）
     ///
     /// total 口径须与 cached 对齐——缓存目录里可以有回收站图的缓存
@@ -1258,6 +1260,7 @@ class MediaStoreRepository(private val context: Context) {
         val safeTw = targetWidth.coerceIn(960, 4096)
         var smallExempt = 0
         var gifCount = 0
+        var trashedCount = 0
         try {
             val bundle = android.os.Bundle().apply {
                 putString(
@@ -1288,10 +1291,29 @@ class MediaStoreRepository(private val context: Context) {
             gifCount = contentResolver.query(
                 collection, arrayOf(MediaStore.Images.Media._ID), gifBundle, null
             )?.use { it.count } ?: 0
+            // 回收站张数（设置页明细面板「回收站」行）：total 口径含回收站
+            //（见上），明细须把这部分标出来让「总数」可解读。MATCH_ONLY
+            // 只取 trashed；selection 与 total 同族（非 GIF）——回收站里的
+            // GIF 不参与任何缓存数字，避免「回收站 > 总数」的口径倒挂。
+            val trashedBundle = android.os.Bundle().apply {
+                putString(
+                    android.content.ContentResolver.QUERY_ARG_SQL_SELECTION,
+                    "(${MediaStore.Images.Media.MIME_TYPE} IS NULL OR ${MediaStore.Images.Media.MIME_TYPE} != ?)",
+                )
+                putStringArray(
+                    android.content.ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS,
+                    arrayOf("image/gif"),
+                )
+                putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_ONLY)
+            }
+            trashedCount = contentResolver.query(
+                collection, arrayOf(MediaStore.Images.Media._ID), trashedBundle, null
+            )?.use { it.count } ?: 0
         } catch (e: Exception) {
             Log.w(TAG, "fullCacheStats smallExempt/gif 查询失败: ${e.message}")
             smallExempt = 0
             gifCount = 0
+            trashedCount = 0
         }
         val bytes = imageCacheBytes()
         return mapOf(
@@ -1299,6 +1321,7 @@ class MediaStoreRepository(private val context: Context) {
             "total" to total,
             "smallExempt" to smallExempt,
             "gifCount" to gifCount,
+            "trashedCount" to trashedCount,
             "full" to (bytes["full"] ?: 0L),
             "thumb" to (bytes["thumb"] ?: 0L),
         )

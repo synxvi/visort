@@ -26,6 +26,7 @@ import 'package:visort_flutter/shared/widgets/spring_popup.dart';
 import 'package:visort_flutter/shared/widgets/toast.dart';
 import 'package:visort_flutter/ui/screens/app_shell_android.dart'
     show DrawerMenuButton, ShellHandle;
+import 'package:visort_flutter/ui/screens/settings_cache_breakdown.dart';
 
 class SettingsScreen extends ConsumerWidget {
   const SettingsScreen({super.key, this.shellHandle});
@@ -276,14 +277,21 @@ class _SwitchRow extends StatelessWidget {
 /// 此处非 bar 按钮）。嵌在外层整行 InkWell 内：内层手势在竞技场胜出，
 /// 点 ⓘ 不会误触开关。
 class _InfoHintButton extends StatelessWidget {
-  const _InfoHintButton({required this.title, required this.body});
+  const _InfoHintButton({required this.title, this.body = '', this.panelBuilder});
 
   final String title;
   final String body;
 
+  /// 自定义富内容面板（缓存进度 ⓘ 的数量组成明细等）：给出时代替
+  /// [_NoteInfoPanel]（[body] 单段文本面板装不下行式排版/右对齐数值）。
+  /// 闭包在面板打开时求值——弹开瞬间读最新轮询数据。
+  final Widget Function()? panelBuilder;
+
   /// 点击 → 按钮正下方弹簧展开说明面板（锚点约定与 ViewOptionsToggle
-  /// 选项面板一致：弹簧起点 = 按钮中心 × 面板顶边，面板右缘离按钮
-  /// 右缘 8，越屏左移钳制，240 定宽）。
+  /// 选项面板一致：弹簧起点 = 按钮中心 × 面板顶边，面板水平中心对准按钮
+  /// 中心、越屏钳制，200 定宽）。下方放不下时翻到按钮上方（2026-12-07：
+  /// 缓存进度明细面板高 ~260dp，而缓存区在设置页底部、按钮下方只剩不到
+  /// 100dp 屏幕；说明面板靠屏底时同理）。
   void _open(BuildContext context) {
     final box = context.findRenderObject() as RenderBox?;
     if (box == null) return;
@@ -299,6 +307,8 @@ class _InfoHintButton extends StatelessWidget {
       // 弹簧起点 = 按钮中心 × 面板顶边：面板自按钮正下方长出来。
       anchorGlobalDx: buttonCx,
       anchorGlobalDy: pos.dy + box.size.height + 4,
+      // 按钮顶边：面板下方放不下时以此为界翻到上方。
+      anchorTopGlobalDy: pos.dy,
       // 面板水平中心对准按钮中心（按钮垂直于面板中心位置）。理想
       // 位置直接算中心；仅在两侧间隙 < 20dp 的贴边风险时 clamp 钳制
       //——按钮靠左 → 离左间隙小、离右间隙大，两边都不贴屏（直觉
@@ -310,7 +320,8 @@ class _InfoHintButton extends StatelessWidget {
       ),
       menuTop: pos.dy + box.size.height + 4,
       menuWidth: menuWidth,
-      menuBuilder: (_) => _NoteInfoPanel(title: title, body: body),
+      menuBuilder: (_) =>
+          panelBuilder?.call() ?? _NoteInfoPanel(title: title, body: body),
     );
   }
 
@@ -517,13 +528,6 @@ class _PickerRow<T> extends StatelessWidget {
 /// 配额档位（MB）：Slider 离散档，默认 1GB。
 const List<int> _kQuotaSteps = [256, 512, 1024, 2048];
 
-String _fmtBytes(int bytes, WidgetRef ref) {
-  final mb = bytes / (1024 * 1024);
-  if (mb < 1) return '${(bytes / 1024).round()} KB';
-  if (mb < 1024) return '${mb.toStringAsFixed(mb < 10 ? 1 : 0)} MB';
-  return '${(mb / 1024).toStringAsFixed(1)} GB';
-}
-
 String _fmtQuota(int mb) => mb >= 1024 ? '${mb ~/ 1024} GB' : '$mb MB';
 
 class _CacheSection extends ConsumerStatefulWidget {
@@ -535,8 +539,7 @@ class _CacheSection extends ConsumerStatefulWidget {
 
 class _CacheSectionState extends ConsumerState<_CacheSection> {
   final MediaStoreChannel _channel = const MediaStoreChannel();
-  ({int cached, int total, int smallExempt, int gifCount, int full, int thumb})?
-      _usage;
+  CacheUsage? _usage;
 
   /// WorkManager 任务态：running / enqueued（排队等充电）/ idle。
   String _workState = 'idle';
@@ -575,8 +578,7 @@ class _CacheSectionState extends ConsumerState<_CacheSection> {
     ]);
     if (!mounted) return;
     setState(() {
-      _usage = results[0]
-          as ({int cached, int total, int smallExempt, int gifCount, int full, int thumb});
+      _usage = results[0] as CacheUsage;
       _workState = results[1] as String;
     });
   }
@@ -585,7 +587,7 @@ class _CacheSectionState extends ConsumerState<_CacheSection> {
   Future<void> _onSwitchToOff() async {
     final fullMb = _usage == null
         ? ''
-        : '（${_fmtBytes(_usage!.full, ref)}）';
+        : '（${fmtCacheBytes(_usage!.full)}）';
     final confirmed = await showConfirmSheet(
       context,
       title: t(ref, 'settings_precache_off_title'),
@@ -612,7 +614,7 @@ class _CacheSectionState extends ConsumerState<_CacheSection> {
       context,
       title: t(ref, 'settings_clear_cache_title'),
       desc: t(ref, 'settings_clear_cache_desc') +
-          '（${_fmtBytes(total, ref)}）',
+          '（${fmtCacheBytes(total)}）',
       cancelText: t(ref, 'cancel'),
       confirmText: t(ref, 'confirm'),
     ).confirmed;
@@ -626,7 +628,7 @@ class _CacheSectionState extends ConsumerState<_CacheSection> {
     setState(() => _clearing = false);
     await _refreshUsage();
     toast(context, t(ref, 'settings_cache_cleared') +
-        ' ${_fmtBytes(freed.full + freed.thumb, ref)}');
+        ' ${fmtCacheBytes(freed.full + freed.thumb)}');
   }
 
   /// 进度行副文案：任务状态 + full 磁盘占用组合。running/enqueued 状态
@@ -636,7 +638,7 @@ class _CacheSectionState extends ConsumerState<_CacheSection> {
   String _statusLine(WidgetRef ref) {
     final u = _usage;
     if (u == null) return '…';
-    final usageStr = _fmtBytes(u.full, ref);
+    final usageStr = fmtCacheBytes(u.full);
     switch (_workState) {
       case 'running':
         return '${t(ref, 'settings_precache_running')} · $usageStr';
@@ -645,22 +647,6 @@ class _CacheSectionState extends ConsumerState<_CacheSection> {
       default:
         return '${t(ref, 'settings_disk_usage')} $usageStr';
     }
-  }
-
-  /// 数量组成行文案：总数 N · 已缓存 C · 未缓存 U（GIF G · 小图 S · 待生成 P）。
-  String _breakdownLine(WidgetRef ref) {
-    final u = _usage;
-    if (u == null) return '…';
-    final totalAll = u.total + u.gifCount;
-    final uncached = totalAll - u.cached;
-    final pending = uncached - u.gifCount - u.smallExempt;
-    return '${t(ref, 'settings_cache_breakdown')}: '
-        '${t(ref, 'settings_cache_bd_total')} $totalAll · '
-        '${t(ref, 'settings_cache_bd_cached')} ${u.cached} · '
-        '${t(ref, 'settings_cache_bd_uncached')} $uncached'
-        '（${t(ref, 'settings_cache_bd_gif')} ${u.gifCount} · '
-        '${t(ref, 'settings_cache_bd_small')} ${u.smallExempt} · '
-        '${t(ref, 'settings_cache_bd_pending')} ${pending < 0 ? 0 : pending}）';
   }
 
   Future<void> _updateConfig({bool? precacheEnabled, int? precacheQuotaMb}) async {
@@ -763,10 +749,12 @@ class _CacheSectionState extends ConsumerState<_CacheSection> {
         // 进度显示行：已缓存张数 + 任务状态 + 磁盘占用（3s 轮询，见
         // initState；点按立即刷）。删除图片会同步删缓存文件，张数与占用
         // 随轮询即时反映。
+        // 纵向内边距 6（他行 10~14）：行内 32×32 的 ⓘ 把主行撑到 32 高，
+        // 文字上下各多出 ~7.6，合计仍≈14。
         InkWell(
           onTap: _refreshUsage,
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -780,6 +768,15 @@ class _CacheSectionState extends ConsumerState<_CacheSection> {
                           fontFamilyFallback: AppFonts.cjkFallback,
                           fontSize: 14,
                         )),
+                    // 数量组成明细 ⓘ（2026-12-07 正文下小字行收纳成弹面
+                    // 板：单行塞六组「label 数字」窄屏折行难读）。紧跟标题
+                    // 文字，与开关行「标题 + 6 + ⓘ」同款；嵌在外层整行
+                    // InkWell 内——内层手势竞技场胜出，点 ⓘ 不误触刷新。
+                    const SizedBox(width: 6),
+                    _InfoHintButton(
+                      title: t(ref, 'settings_cache_breakdown'),
+                      panelBuilder: () => CacheBreakdownPanel(usage: _usage),
+                    ),
                     const Spacer(),
                     Text(
                       usage == null
@@ -796,19 +793,6 @@ class _CacheSectionState extends ConsumerState<_CacheSection> {
                 const SizedBox(height: 3),
                 Text(
                   _statusLine(ref),
-                  style: const TextStyle(
-                      fontFamily: 'Space Mono',
-                      fontFamilyFallback: ['Noto Sans Mono CJK SC'],
-                      color: AppColors.muted,
-                      fontSize: 12),
-                ),
-                const SizedBox(height: 3),
-                // 数量组成行（磁盘占用下方）：总数（含 GIF）/ 已缓存 /
-                // 未缓存拆分（GIF 永不入缓存、小图豁免不生成 blob、剩余
-                // 待生成）。未缓存 = 总 - 已缓存；待生成 = 未缓存 - GIF -
-                // 小图（cached 残留旧小图 blob 时轻微偏差，展示口径）。
-                Text(
-                  _breakdownLine(ref),
                   style: const TextStyle(
                       fontFamily: 'Space Mono',
                       fontFamilyFallback: ['Noto Sans Mono CJK SC'],
